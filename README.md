@@ -71,7 +71,13 @@ The display immediately redraws with the new orientation, and your preference is
   - Night: Low-light exposure, high contrast, artificial lighting (street lamps, illuminated windows)
 - **Astronomical Accuracy**: Calculates precise sun and moon positions to inform image generation
 - **Customizable Style**: Configure your preferred artistic style (e.g., "80s anime", "cyberpunk", "impressionist painting")
-- **Smart Caching**: Generated images are cached and refreshed on a configurable schedule (default: every 6 hours)
+- **Scheduled Refresh**: The background is refreshed on a configurable schedule (default: every hour)
+- **Image Reuse**: Each generated image is saved for its weather + time-of-day combination and reused when those conditions return, so the AI provider is only called for new combinations
+  - Weather is grouped into: clear, partly cloudy, overcast, light rain, rain, heavy rain, thunderstorm, snow, fog, haze, windstorm
+  - Time of day is grouped into: day, twilight (within 45 minutes of sunrise or sunset), night
+  - Clear and partly cloudy nights also get a full, half or no moon, matching the real phase; the moon is left out on other nights
+  - Changing the style, model, location, lighting text or orientation creates new images rather than reusing old ones
+  - Images are kept for 30 days, up to 60 images, in `config/ai_image_cache/`. Change this or turn it off in **Display & Image** in the admin portal (restart the app to apply), and clear saved images under **Cache Health**
 - **Fallback Support**: Automatically falls back to static images if API is unavailable or disabled
 - **Provider Flexibility**: Supports OpenAI image models (DALL-E 2/3, GPT-Image variants) and Pixazo text-to-image generation
 - **Orientation-Aware**: Generates images in the appropriate aspect ratio for your display orientation
