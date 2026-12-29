@@ -21,6 +21,7 @@ import requests
 
 from settings_store import DEFAULT_CONFIG, SettingsStore
 from service.ai_background_service import AIBackgroundService
+from service.ai_image_cache import DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_IMAGES, cache_stats as ai_image_cache_stats, clear_cache as clear_ai_image_cache
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -888,6 +889,9 @@ HTML_PAGE = """<!doctype html>
           <div class="field"><label>Font Size Subtitle</label><input id="fontSizeSubtitle" type="number" min="1" /></div>
           <div class="field"><label>Orientation Strategy</label><select id="orientationStrategy"><option value="cover">cover</option><option value="contain">contain</option></select></div>
           <div class="field"><label>Max Square Size</label><input id="maxSquareSize" type="number" min="1" /></div>
+          <div class="field ai-enabled-only"><label>Reuse AI Images</label><select id="aiCacheEnabled"><option value="true">true</option><option value="false">false</option></select></div>
+          <div class="field ai-enabled-only"><label>Reuse AI Images For (Days)</label><input id="aiCacheMaxAgeDays" type="number" min="1" /></div>
+          <div class="field ai-enabled-only"><label>Max Saved AI Images</label><input id="aiCacheMaxImages" type="number" min="1" /></div>
           <div class="field"><label>Legacy Fallback Image</label><input id="fallbackImagePath" /><div class="field-upload"><button type="button" class="secondary" id="uploadFallbackImageBtn">Upload</button></div></div>
           <div class="field orientation-portrait-only"><label>Fallback Day Portrait</label><input id="fallbackDayPortrait" /><div class="field-upload"><button type="button" class="secondary" id="uploadFallbackDayPortraitBtn">Upload</button><button type="button" class="secondary ai-enabled-only" id="setFallbackDayPortraitFromCurrentBtn">Use Current Generated</button></div></div>
           <div class="field orientation-portrait-only"><label>Fallback Night Portrait</label><input id="fallbackNightPortrait" /><div class="field-upload"><button type="button" class="secondary" id="uploadFallbackNightPortraitBtn">Upload</button><button type="button" class="secondary ai-enabled-only" id="setFallbackNightPortraitFromCurrentBtn">Use Current Generated</button></div></div>
@@ -993,7 +997,7 @@ HTML_PAGE = """<!doctype html>
     <section class="card card-wide">
       <h2>Cache Health</h2>
       <div class="content">
-        <div class="row"><button id="refreshCacheStatsBtn">Refresh Cache Stats</button></div>
+        <div class="row"><button id="refreshCacheStatsBtn">Refresh Cache Stats</button><button id="clearAiImageCacheBtn" class="debug-audio-delete-btn">Clear Saved AI Images</button></div>
         <div id="cacheStats" class="meta">Loading cache stats...</div>
       </div>
     </section>
@@ -1039,6 +1043,9 @@ HTML_PAGE = """<!doctype html>
       fontSizeSubtitle: document.getElementById("fontSizeSubtitle"),
       orientationStrategy: document.getElementById("orientationStrategy"),
       maxSquareSize: document.getElementById("maxSquareSize"),
+      aiCacheEnabled: document.getElementById("aiCacheEnabled"),
+      aiCacheMaxAgeDays: document.getElementById("aiCacheMaxAgeDays"),
+      aiCacheMaxImages: document.getElementById("aiCacheMaxImages"),
       fallbackImagePath: document.getElementById("fallbackImagePath"),
       portraitAlbumBackgroundColor: document.getElementById("portraitAlbumBackgroundColor"),
       smallAlbumCoverPx: document.getElementById("smallAlbumCoverPx"),
@@ -1358,6 +1365,9 @@ HTML_PAGE = """<!doctype html>
       fields.fontSizeSubtitle.value = data.font_size_subtitle ?? 30;
       fields.orientationStrategy.value = data.orientation_strategy || "cover";
       fields.maxSquareSize.value = data.max_square_size ?? 1024;
+      fields.aiCacheEnabled.value = String(data.ai_cache_enabled ?? true);
+      fields.aiCacheMaxAgeDays.value = data.ai_cache_max_age_days ?? 30;
+      fields.aiCacheMaxImages.value = data.ai_cache_max_images ?? 60;
       fields.fallbackImagePath.value = data.fallback_image_path || "";
       fields.portraitAlbumBackgroundColor.value = data.portrait_album_background_color || "black";
       fields.smallAlbumCoverPx.value = data.small_album_cover_px ?? 450;
@@ -1861,6 +1871,9 @@ HTML_PAGE = """<!doctype html>
         font_size_subtitle: Number(fields.fontSizeSubtitle.value),
         orientation_strategy: fields.orientationStrategy.value,
         max_square_size: Number(fields.maxSquareSize.value),
+        ai_cache_enabled: boolFromSelect(fields.aiCacheEnabled.value),
+        ai_cache_max_age_days: Number(fields.aiCacheMaxAgeDays.value),
+        ai_cache_max_images: Number(fields.aiCacheMaxImages.value),
         fallback_image_path: fields.fallbackImagePath.value.trim(),
         portrait_album_background_color: fields.portraitAlbumBackgroundColor.value.trim(),
         small_album_cover_px: Number(fields.smallAlbumCoverPx.value),
@@ -2035,6 +2048,25 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    async function clearAiImageCache() {
+      if (!window.confirm('Delete all saved AI images? New ones will be generated (and billed) as conditions come up.')) {
+        return;
+      }
+
+      try {
+        const res = await apiFetch('/api/ai-image-cache/clear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirm: true })
+        });
+        const data = await res.json();
+        setStatus(res.ok ? data.message : buildApiErrorMessage(data, 'Failed to clear saved AI images.'), res.ok);
+        await loadCacheStats();
+      } catch (error) {
+        setStatus(`Failed to clear saved AI images: ${error}`, false);
+      }
+    }
+
     async function restartMainApp() {
       if (!window.confirm('Restart the main now-playing app service now?')) {
         return;
@@ -2155,6 +2187,9 @@ HTML_PAGE = """<!doctype html>
       if (enrichment.oldest_updated_at) {
         lines.push(`Enrichment oldest: ${enrichment.oldest_updated_at}`);
       }
+
+      const aiImages = data.ai_image_cache || {};
+      lines.push(`Saved AI images: ${aiImages.image_count ?? 0} (${(Number(aiImages.size_bytes || 0) / 1048576).toFixed(1)} MB)`);
 
       const weather = data.weather_cache || {};
       lines.push(`Weather cache present: ${weather.present ? "yes" : "no"}`);
@@ -2315,6 +2350,7 @@ HTML_PAGE = """<!doctype html>
       validateApiKey('pixazoApiKey', 'pixazoApiKeyValidation', 'pixazo_key', true);
     });
     document.getElementById("refreshCacheStatsBtn").addEventListener("click", loadCacheStats);
+    document.getElementById("clearAiImageCacheBtn").addEventListener("click", clearAiImageCache);
     setupFallbackUploadButtons();
     setupUseCurrentGeneratedButtons();
 
@@ -2848,6 +2884,9 @@ def build_config_options(config: Dict[str, Any]) -> Dict[str, Any]:
         "small_album_cover_px": int(display_cfg.get("small_album_cover_px", 450)),
         "orientation_strategy": _string_with_default(image_cfg.get("orientation_strategy"), "cover"),
         "max_square_size": int(image_cfg.get("max_square_size", 1024)),
+        "ai_cache_enabled": bool(image_cfg.get("ai_cache_enabled", True)),
+        "ai_cache_max_age_days": int(image_cfg.get("ai_cache_max_age_days", DEFAULT_MAX_AGE_DAYS)),
+        "ai_cache_max_images": int(image_cfg.get("ai_cache_max_images", DEFAULT_MAX_IMAGES)),
         "fallback_image_path": str(image_cfg.get("fallback_image_path", "")),
         "weather_refresh_seconds": int(weather_cfg.get("background_refresh_seconds", 3600)),
         "weather_timezone": _string_with_default(weather_cfg.get("timezone"), DEFAULT_WEATHER_TIMEZONE),
@@ -2972,6 +3011,9 @@ def apply_config_options(config: Dict[str, Any], options: Dict[str, Any], persis
   _set_nested(updated, ["image", "fallback_image_path_night_landscape"], str(options.get("fallback_night_landscape", "")))
   _set_nested(updated, ["image", "orientation_strategy"], _string_with_default(options.get("orientation_strategy"), "cover"))
   _set_nested(updated, ["image", "max_square_size"], int(options.get("max_square_size", 1024)))
+  _set_nested(updated, ["image", "ai_cache_enabled"], bool(options.get("ai_cache_enabled", True)))
+  _set_nested(updated, ["image", "ai_cache_max_age_days"], int(options.get("ai_cache_max_age_days", DEFAULT_MAX_AGE_DAYS)))
+  _set_nested(updated, ["image", "ai_cache_max_images"], int(options.get("ai_cache_max_images", DEFAULT_MAX_IMAGES)))
   fallback_image_path = options.get("fallback_image_path")
   if isinstance(fallback_image_path, str):
     _set_nested(updated, ["image", "fallback_image_path"], fallback_image_path.strip())
@@ -3044,6 +3086,7 @@ def build_cache_stats_payload() -> Dict[str, Any]:
     "database_path": str(db_path),
     "database_size_bytes": int(db_size),
     "enrichment_cache": SETTINGS_STORE.enrichment_cache_stats(),
+    "ai_image_cache": ai_image_cache_stats(),
     "weather_cache": {
       "present": bool(weather_cache),
       "updated_at": SETTINGS_STORE.weather_cache_updated_at(),
@@ -3514,6 +3557,15 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
               "cleared_bytes": result.get("cleared_bytes", 0),
             }
           )
+          return
+
+        if path == "/api/ai-image-cache/clear":
+          if not isinstance(payload, dict) or payload.get("confirm") is not True:
+            self._send_json({"error": "Confirmation required to clear saved AI images."}, HTTPStatus.BAD_REQUEST)
+            return
+
+          removed = clear_ai_image_cache()
+          self._send_json({"message": f"Deleted {removed} saved AI images.", "deleted_count": removed})
           return
 
         if path == "/api/app/restart":

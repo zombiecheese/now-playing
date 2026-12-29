@@ -98,6 +98,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "fallback_image_path_day_landscape": "resources/landscape_default_day.png",
         "fallback_image_path_night_landscape": "resources/landscape_default_night.png",
         "fallback_image_path": "resources/default.jpg",
+        "ai_cache_enabled": True,
+        "ai_cache_max_age_days": 30,
+        "ai_cache_max_images": 60,
     },
     "lighting": {
         "day": "Use daytime lighting: natural brightness, appropriate color temperature, balanced contrast, and realistic shadows.",

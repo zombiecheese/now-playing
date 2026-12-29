@@ -15,13 +15,13 @@ from logger import Logger
 from config import Config
 from util import Util  # to parse geo_coordinates
 from openai import OpenAI  # OpenAI client for Images API
+from service.ai_image_cache import AIImageCache, DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_IMAGES, moon_type, weather_category
 
 # Optional astro imports (fail-soft if not present)
 try:
     # NOTE: These imports match Astral v2+ API
     from astral import Observer
     from astral.sun import azimuth as sun_azimuth, elevation as sun_elevation
-    from astral.moon import phase as moon_phase
     _ASTRAL_OK = True
 except Exception:
     _ASTRAL_OK = False
@@ -37,6 +37,18 @@ OpenAIImageSize = Literal[
     "1792x1024",
     "1024x1792",
 ]
+
+
+# Sunrise/sunset +/- this window counts as twilight
+TWILIGHT_WINDOW = datetime.timedelta(minutes=45)
+# Bump when the prompt wording changes, so images made with the old prompt aren't reused
+IMAGE_CACHE_VERSION = 2
+
+MOON_PROMPTS = {
+    "full": "Include a bright full moon in the night sky.",
+    "half": "Include a half moon in the night sky.",
+    "none": "Do not show a moon in the night sky.",
+}
 
 
 class AIBackgroundService:
@@ -117,6 +129,14 @@ class AIBackgroundService:
         self._max_image_dimension = int((image_cfg.get("max_dimension") or (self._config.get("image", {}) or {}).get("max_dimension") or 2048))
         # square size for square-only models (DALL·E fallback)
         self._max_square_size = int((image_cfg.get("max_square_size") or (self._config.get("image", {}) or {}).get("max_square_size") or 1024))
+
+        # Reuse images for weather/time-of-day combinations we've already generated
+        self._image_cache = AIImageCache(
+            self._logger,
+            enabled=bool(image_cfg.get("ai_cache_enabled", True)),
+            max_age_days=float(image_cfg.get("ai_cache_max_age_days", DEFAULT_MAX_AGE_DAYS)),
+            max_images=int(image_cfg.get("ai_cache_max_images", DEFAULT_MAX_IMAGES)),
+        )
 
         self._client: Optional[OpenAI] = None
         self._last_refresh: Optional[datetime.datetime] = None
@@ -237,7 +257,7 @@ class AIBackgroundService:
     def _sun_moon_context(self) -> str:
         """
         Returns a natural language snippet about sun or moon at current time & coords.
-        Daytime -> sun azimuth/elevation; Night -> moon phase (as percentage).
+        Daytime -> sun azimuth/elevation; Night -> full, half or no moon.
         Fallbacks gracefully if astral isn't available or coords invalid.
         """
         # Use cached results only if still fresh (within TTL)
@@ -252,40 +272,23 @@ class AIBackgroundService:
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
 
-        # Use cached weather if present, otherwise try to fetch
-        if not self._weather_cache:
-            self._fetch_weather_data()
-
-        try:
-            sys_info = (self._weather_cache or {}).get("sys", {}) or {}
-            sunrise_ts = sys_info.get("sunrise")
-            sunset_ts = sys_info.get("sunset")
-            if sunrise_ts and sunset_ts:
-                sunrise_utc = datetime.datetime.utcfromtimestamp(sunrise_ts).replace(tzinfo=datetime.timezone.utc)
-                sunset_utc = datetime.datetime.utcfromtimestamp(sunset_ts).replace(tzinfo=datetime.timezone.utc)
-                is_day = sunrise_utc <= now_utc <= sunset_utc
+        period = self._time_period()
+        if period != "day":
+            if period == "twilight":
+                self._astro_text = "Show the glow of the sun low on the horizon, with no moon in the sky."
             else:
-                # fallback to timezone/local-hour heuristic
-                local_hour = datetime.datetime.now().hour
-                is_day = 7 <= local_hour <= 19
-        except Exception as e:
-            self._logger.debug(f"OpenWeather day/night check failed: {type(e).__name__}: {e}")
-            local_hour = datetime.datetime.now().hour
-            is_day = 7 <= local_hour <= 19
+                self._astro_text = MOON_PROMPTS[self._visible_moon()]
+            self._astro_text_timestamp = datetime.datetime.now()
+            return self._astro_text
 
         if _ASTRAL_OK:
             try:
                 if self._lat is None or self._lon is None:
                     raise ValueError("Coordinates not available for Astral computation")
                 obs = Observer(latitude=float(self._lat), longitude=float(self._lon), elevation=0.0)
-                if is_day:
-                    az = float(sun_azimuth(obs, now_utc))
-                    el = float(sun_elevation(obs, now_utc))
-                    self._astro_text = f"Include the sun at its current position (azimuth {az:.0f}°, elevation {el:.0f}°)."
-                else:
-                    ph_days = float(moon_phase(now_utc))
-                    ph_pct = max(0.0, min(100.0, (ph_days / 29.53) * 100.0))
-                    self._astro_text = f"Include the moon with its current phase (~{ph_pct:.0f}%)."
+                az = float(sun_azimuth(obs, now_utc))
+                el = float(sun_elevation(obs, now_utc))
+                self._astro_text = f"Include the sun at its current position (azimuth {az:.0f}°, elevation {el:.0f}°)."
                 self._astro_text_timestamp = datetime.datetime.now()
                 return self._astro_text
             except Exception as e:
@@ -415,6 +418,70 @@ class AIBackgroundService:
             local_hour = datetime.datetime.now().hour
             return 7 <= local_hour <= 19
 
+    def _time_period(self) -> str:
+        """
+        Returns "twilight" (around sunrise or sunset), "day" or "night".
+        Without sunrise/sunset data this is just day/night.
+        """
+        is_day = self._is_daytime()  # also refreshes stale weather data
+        sys_info = (self._weather_cache or {}).get("sys", {}) or {}
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for event in ("sunrise", "sunset"):
+            timestamp = sys_info.get(event)
+            if timestamp:
+                event_time = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc)
+                if abs(now - event_time) <= TWILIGHT_WINDOW:
+                    return "twilight"
+        return "day" if is_day else "night"
+
+    def _visible_moon(self) -> str:
+        """
+        Returns "full", "half" or "none" for tonight's sky. The moon is only shown
+        when the sky is clear enough, so cloudy nights don't need an image per phase.
+        """
+        weather = weather_category((self._weather_cache or {}).get("raw"))
+        if weather not in ("clear", "partly-cloudy"):
+            return "none"
+        return moon_type(datetime.datetime.now(datetime.timezone.utc))
+
+    def _image_cache_key(self, model: str, size: str) -> Optional[str]:
+        """
+        Cache key for the current conditions, or None if the weather is unknown
+        (an image made without real weather shouldn't be reused as if it had some).
+        """
+        weather = weather_category((self._weather_cache or {}).get("raw"))
+        if weather is None:
+            return None
+        period = self._time_period()
+        if period == "night":
+            period = f"night-moon-{self._visible_moon()}"
+        return AIImageCache.build_key(
+            weather,
+            period,
+            self._get_current_orientation(),
+            {
+                "version": IMAGE_CACHE_VERSION,
+                "provider": self._provider,
+                "model": model,
+                "size": size,
+                "style": self._prompt_style,
+                "lighting": self._lighting_cfg,
+                "coordinates": [self._lat, self._lon],
+            },
+        )
+
+    def _restore_cached_image(self, key: Optional[str]) -> bool:
+        """Use a cached image instead of generating one. Returns False if there isn't one."""
+        if key is None or not self._image_cache.restore(key, self._outfile):
+            return False
+        self._last_refresh = datetime.datetime.now()
+        self._logger.info("Reused cached AI background (no image generated): %s", key)
+        return True
+
+    def _cache_generated_image(self, key: Optional[str]) -> None:
+        if key is not None:
+            self._image_cache.store(key, self._outfile)
+
     # --- NEW: choose an appropriate fallback image path based on day/night
     def _choose_fallback_path(self) -> str:
         """
@@ -476,9 +543,7 @@ class AIBackgroundService:
 
         # Prefer lighting strings provided in config under the `lighting` key.
         astro = (self._sun_moon_context() or "").lower()
-        # Detect twilight keywords first
-        is_twilight = any(k in astro for k in ("civil twilight", "dusk", "dawn", "twilight"))
-        if is_twilight:
+        if self._time_period() == "twilight":
             result = self._lighting_cfg.get("twilight") or (
                 "Use twilight lighting: soft low-angle light, gentle shadows, a sky gradient, moderate contrast, and selective artificial lights beginning to appear."
             )
@@ -1039,6 +1104,10 @@ class AIBackgroundService:
                     self._apply_fallback_image()
                     return
                 self._prepare_context()
+                width, height = self._pixazo_image_dimensions()
+                cache_key = self._image_cache_key(self._pixazo_model, f"{width}x{height}")
+                if self._restore_cached_image(cache_key):
+                    return
                 prompt = self._build_dynamic_prompt()
                 try:
                     result = self._generate_pixazo_text_to_image(prompt, self._outfile)
@@ -1049,6 +1118,7 @@ class AIBackgroundService:
                         result.get("model"),
                         result.get("size"),
                     )
+                    self._cache_generated_image(cache_key)
                     return
                 except Exception as pixazo_err:
                     self._logger.error("Pixazo image generation failed: %s", pixazo_err, exc_info=True)
@@ -1069,10 +1139,14 @@ class AIBackgroundService:
             # Prepare all per-refresh context (weather, astro, lighting, model info, image size)
             self._prepare_context()
 
-            # Attempt to generate the image via Images API
-            prompt = self._build_dynamic_prompt()
             # prefer the prepared image size if available
             size = self._image_size or self._choose_image_size()
+            cache_key = self._image_cache_key(str(self._image_model), size)
+            if self._restore_cached_image(cache_key):
+                return
+
+            # Attempt to generate the image via Images API
+            prompt = self._build_dynamic_prompt()
             size_arg = self._coerce_openai_image_size(size)
             self._logger.debug("OpenAI image prompt: %s", prompt)
             self._logger.debug("Image generation model=%s size=%s", self._image_model, size)
@@ -1158,6 +1232,7 @@ class AIBackgroundService:
                             f.write(resp_img.content)
                         self._last_refresh = datetime.datetime.now()
                         self._logger.info(f"AI background image fetched from URL -> {self._outfile} (source: {image_url})")
+                        self._cache_generated_image(cache_key)
                         return
                     except Exception as e:
                         try:
@@ -1291,6 +1366,7 @@ class AIBackgroundService:
                 f.write(base64.b64decode(image_base64))
             self._last_refresh = datetime.datetime.now()
             self._logger.info(f"AI background image refreshed -> {self._outfile}")
+            self._cache_generated_image(cache_key)
         except Exception as e:
             self._logger.error(f"Failed to refresh AI background image: {e}", exc_info=True)
             # On outer failure, still try fallback once
