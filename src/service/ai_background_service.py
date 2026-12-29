@@ -53,8 +53,8 @@ MOON_PROMPTS = {
 }
 
 # Weather is always fetched in Celsius, wherever the display is
-EXTREME_HEAT_ABOVE_C = 40.0  # 104°F
-EXTREME_COLD_BELOW_C = 3.0  # 37.4°F
+EXTREME_HEAT_FROM_C = 40  # and above (104°F)
+EXTREME_COLD_FROM_C = 3  # and below (37.4°F)
 # These replace the weather description. No people, both for taste and so providers don't refuse.
 EXTREME_WEATHER_PROMPTS = {
     "extreme-heat": (
@@ -506,12 +506,13 @@ class AIBackgroundService:
             return self.simulated_extreme
         raw = (self._weather_cache or {}).get("raw") or {}
         try:
-            temperature = float(raw["main"]["temp"])
+            # Rounded like the temperature on screen, so a displayed 40°C always counts as 40
+            temperature = round(float(raw["main"]["temp"]))
         except (KeyError, TypeError, ValueError):
             return None
-        if temperature > EXTREME_HEAT_ABOVE_C:
+        if temperature >= EXTREME_HEAT_FROM_C:
             return "extreme-heat"
-        if temperature < EXTREME_COLD_BELOW_C:
+        if temperature <= EXTREME_COLD_FROM_C:
             return "extreme-cold"
         return None
 

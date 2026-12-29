@@ -65,7 +65,7 @@ The display immediately redraws with the new orientation, and your preference is
 
 - **Dynamic Background Generation**: Uses an AI image provider (OpenAI or Pixazo) to create unique screensaver backgrounds
 - **Weather-Aware**: Incorporates current weather conditions, temperature, and location into the generated imagery
-- **Extreme Weather Art**: Over 40°C (104°F) the city is shown on fire and destroyed by heat; under 3°C (37.4°F) it is frozen solid and crushed by ice. Both are deliberately brutal and over the top, and use the actual temperature, not "feels like". To see them early, choose one under **Preview Weather** in the admin portal and generate a test image
+- **Extreme Weather Art**: At 40°C (104°F) and above the city is shown on fire and destroyed by heat; at 3°C (37.4°F) and below it is frozen solid and crushed by ice. Both are deliberately brutal and over the top, and use the actual temperature as shown on the display, not "feels like". To see them early, choose one under **Preview Weather** in the admin portal and generate a test image
 - **Time-of-Day Adaptation**: Automatically adjusts lighting, color temperature, and scene elements based on:
   - Daytime: Natural brightness, realistic shadows, balanced contrast
   - Twilight: Soft low-angle light, gentle shadows, sky gradients

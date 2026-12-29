@@ -880,7 +880,7 @@ HTML_PAGE = """<!doctype html>
           </div>
           <div class="subsection">
             <div class="section-title">Prompt Preview</div>
-            <div class="field"><label>Preview Weather</label><select id="previewWeather"><option value="">Current weather</option><option value="extreme-heat">Extreme heat (over 40°C / 104°F)</option><option value="extreme-cold">Extreme cold (under 3°C / 37.4°F)</option></select></div>
+            <div class="field"><label>Preview Weather</label><select id="previewWeather"><option value="">Current weather</option><option value="extreme-heat">Extreme heat (40°C / 104°F and above)</option><option value="extreme-cold">Extreme cold (3°C / 37.4°F and below)</option></select></div>
             <div class="row"><button type="button" class="secondary" id="previewPromptBtn">Preview Current Prompt</button></div>
             <textarea id="promptPreview" class="meta" rows="5" readonly style="width:100%;margin-top:8px;resize:vertical;"></textarea>
           </div>

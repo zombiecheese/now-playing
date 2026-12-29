@@ -96,12 +96,13 @@ class AIBackgroundTest(unittest.TestCase):
         self.assert_generates(False)
 
     def test_extreme_temperatures(self):
-        for temperature in (40, 3):
+        for temperature in (39.4, 3.6):
             self.temperature = temperature
             prompt = self.prompt()
             self.assertIn("accurate local weather", prompt)
             self.assertNotIn("apocalypse", prompt)
-        for temperature, expected in ((40.1, "heat apocalypse"), (2.9, "ice apocalypse"), (-5, "ice apocalypse")):
+        for temperature, expected in ((40, "heat apocalypse"), (39.6, "heat apocalypse"), (45, "heat apocalypse"),
+                                      (3, "ice apocalypse"), (3.4, "ice apocalypse"), (-5, "ice apocalypse")):
             self.temperature = temperature
             prompt = self.prompt()
             self.assertIn(expected, prompt)
