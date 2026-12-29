@@ -3,7 +3,7 @@ import base64
 import datetime
 import logging
 import os
-import shutil
+import hashlib
 from pathlib import Path
 from typing import Literal, Optional, Tuple, cast
 
@@ -15,7 +15,7 @@ from logger import Logger
 from config import Config
 from util import Util  # to parse geo_coordinates
 from openai import OpenAI  # OpenAI client for Images API
-from service.ai_image_cache import AIImageCache, DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_IMAGES, moon_type, weather_category
+from service.ai_image_cache import AIImageCache, DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_IMAGES, moon_type, weather_category, write_image_atomic
 
 # Optional astro imports (fail-soft if not present)
 try:
@@ -43,6 +43,8 @@ OpenAIImageSize = Literal[
 TWILIGHT_WINDOW = datetime.timedelta(minutes=45)
 # Bump when the prompt wording changes, so images made with the old prompt aren't reused
 IMAGE_CACHE_VERSION = 2
+# How long to wait before trying again when a refresh fails outright
+FAILED_REFRESH_RETRY_SECONDS = 300
 
 MOON_PROMPTS = {
     "full": "Include a bright full moon in the night sky.",
@@ -140,6 +142,8 @@ class AIBackgroundService:
 
         self._client: Optional[OpenAI] = None
         self._last_refresh: Optional[datetime.datetime] = None
+        self._last_attempt: Optional[datetime.datetime] = None
+        self._showing_ai_image = False  # False while the output is a fallback image
 
         # Cached per-refresh context (to avoid duplicate decisions/network calls)
         self._weather_cache: Optional[dict] = None
@@ -224,10 +228,48 @@ class AIBackgroundService:
         Decide if we should attempt a refresh based on TTL only.
         (Do NOT gate on OpenAI client presence, so fallback can still run.)
         """
+        now = datetime.datetime.now()
+        if self._last_attempt and (not self._last_refresh or self._last_refresh < self._last_attempt):
+            # The last attempt failed without even a fallback; don't retry on every loop
+            return (now - self._last_attempt).total_seconds() >= FAILED_REFRESH_RETRY_SECONDS
         if not self._last_refresh:
             return True
         age = (datetime.datetime.now() - self._last_refresh).total_seconds()
         return age >= self._refresh_seconds
+
+    def needs_refresh(self) -> bool:
+        return self._should_refresh()
+
+    def inherit_refresh_state(self, previous: "AIBackgroundService") -> None:
+        """
+        Carry on the refresh schedule from the instance being replaced after a settings
+        change, unless the change affects the picture or there's no AI picture yet.
+        """
+        def picture(service: "AIBackgroundService") -> tuple:
+            return (
+                service._picture_settings(),
+                service._outfile,
+                service._display_width,
+                service._display_height,
+                service._orientation_strategy,
+                service._max_image_dimension,
+                service._max_square_size,
+            )
+
+        if previous._showing_ai_image and picture(self) == picture(previous):
+            self._last_refresh = previous._last_refresh
+            self._showing_ai_image = True
+
+    def _picture_settings(self) -> dict:
+        """The settings that change what the generated picture looks like."""
+        return {
+            "version": IMAGE_CACHE_VERSION,
+            "provider": self._provider,
+            "model": self._pixazo_model if self._provider == "pixazo" else str(self._image_model),
+            "style": self._prompt_style,
+            "lighting": self._lighting_cfg,
+            "coordinates": [self._lat, self._lon],
+        }
 
     # --- helper to fetch city name + weather description using OpenWeather
     def _fetch_city_and_weather_desc(self) -> Tuple[str, str]:
@@ -444,7 +486,7 @@ class AIBackgroundService:
             return "none"
         return moon_type(datetime.datetime.now(datetime.timezone.utc))
 
-    def _image_cache_key(self, model: str, size: str) -> Optional[str]:
+    def _image_cache_key(self, size: str) -> Optional[str]:
         """
         Cache key for the current conditions, or None if the weather is unknown
         (an image made without real weather shouldn't be reused as if it had some).
@@ -459,15 +501,7 @@ class AIBackgroundService:
             weather,
             period,
             self._get_current_orientation(),
-            {
-                "version": IMAGE_CACHE_VERSION,
-                "provider": self._provider,
-                "model": model,
-                "size": size,
-                "style": self._prompt_style,
-                "lighting": self._lighting_cfg,
-                "coordinates": [self._lat, self._lon],
-            },
+            {**self._picture_settings(), "size": size},
         )
 
     def _restore_cached_image(self, key: Optional[str]) -> bool:
@@ -475,10 +509,12 @@ class AIBackgroundService:
         if key is None or not self._image_cache.restore(key, self._outfile):
             return False
         self._last_refresh = datetime.datetime.now()
+        self._showing_ai_image = True
         self._logger.info("Reused cached AI background (no image generated): %s", key)
         return True
 
     def _cache_generated_image(self, key: Optional[str]) -> None:
+        self._showing_ai_image = True
         if key is not None:
             self._image_cache.store(key, self._outfile)
 
@@ -944,9 +980,7 @@ class AIBackgroundService:
     def _download_image_to_file(self, image_url: str, output_path: str, timeout: float = 20.0) -> None:
         response = requests.get(image_url, timeout=timeout)
         response.raise_for_status()
-        output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(response.content)
+        write_image_atomic(output_path, response.content)
 
     def _pixazo_image_dimensions(self) -> Tuple[int, int]:
         orientation = self._get_current_orientation()
@@ -1084,12 +1118,24 @@ class AIBackgroundService:
             "path": str(output),
         }
 
-    def refresh_background_if_needed(self) -> None:
-        """Generate & save a background image if TTL has expired (with robust fallback)."""
-        try:
-            if not self._should_refresh():
-                return
+    def refresh_background_if_needed(self) -> bool:
+        """Refresh the background image if TTL has expired. Returns True if the image changed."""
+        if not self._should_refresh():
+            return False
+        before = self._output_digest()
+        self._last_attempt = datetime.datetime.now()
+        self._refresh_background()
+        return self._output_digest() != before
 
+    def _output_digest(self) -> Optional[str]:
+        try:
+            return hashlib.sha256(Path(self._outfile).read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def _refresh_background(self) -> None:
+        """Generate & save a background image (with robust fallback)."""
+        try:
             # Short-circuit if coordinates invalid
             if not self._coords_ok:
                 self._logger.error(
@@ -1105,7 +1151,7 @@ class AIBackgroundService:
                     return
                 self._prepare_context()
                 width, height = self._pixazo_image_dimensions()
-                cache_key = self._image_cache_key(self._pixazo_model, f"{width}x{height}")
+                cache_key = self._image_cache_key(f"{width}x{height}")
                 if self._restore_cached_image(cache_key):
                     return
                 prompt = self._build_dynamic_prompt()
@@ -1141,7 +1187,7 @@ class AIBackgroundService:
 
             # prefer the prepared image size if available
             size = self._image_size or self._choose_image_size()
-            cache_key = self._image_cache_key(str(self._image_model), size)
+            cache_key = self._image_cache_key(size)
             if self._restore_cached_image(cache_key):
                 return
 
@@ -1227,9 +1273,7 @@ class AIBackgroundService:
                     try:
                         resp_img = requests.get(image_url, timeout=10.0)
                         resp_img.raise_for_status()
-                        os.makedirs(os.path.dirname(self._outfile), exist_ok=True)
-                        with open(self._outfile, "wb") as f:
-                            f.write(resp_img.content)
+                        write_image_atomic(self._outfile, resp_img.content)
                         self._last_refresh = datetime.datetime.now()
                         self._logger.info(f"AI background image fetched from URL -> {self._outfile} (source: {image_url})")
                         self._cache_generated_image(cache_key)
@@ -1361,9 +1405,7 @@ class AIBackgroundService:
                 return
 
             # Save generated image
-            os.makedirs(os.path.dirname(self._outfile), exist_ok=True)
-            with open(self._outfile, "wb") as f:
-                f.write(base64.b64decode(image_base64))
+            write_image_atomic(self._outfile, base64.b64decode(image_base64))
             self._last_refresh = datetime.datetime.now()
             self._logger.info(f"AI background image refreshed -> {self._outfile}")
             self._cache_generated_image(cache_key)
@@ -1389,9 +1431,9 @@ class AIBackgroundService:
                 self._logger.error(f"Fallback image not found: {fallback_path}")
                 return False
 
-            os.makedirs(os.path.dirname(self._outfile), exist_ok=True)
-            shutil.copyfile(fallback_path, self._outfile)
+            write_image_atomic(self._outfile, Path(fallback_path).read_bytes())
             self._last_refresh = datetime.datetime.now()
+            self._showing_ai_image = False
             self._logger.info(
                 f"Used fallback image -> {self._outfile} (source: {fallback_path})"
             )

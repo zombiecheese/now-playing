@@ -12,6 +12,7 @@ import gpiod
 import gpiodevice
 from gpiod.line import Bias, Direction, Edge
 import threading
+import copy
 
 # Local imports
 from logger import Logger
@@ -20,7 +21,7 @@ from settings_store import SettingsStore
 from state_manager import StateManager, DisplayState
 from service.song_identify_service import SongIdentifyService, SongInfo
 from audio_processing_utils import AudioProcessingUtils  # <-- fixed typo
-from service.audio_recording_service import AudioRecordingService
+from service.audio_recording_service import AudioRecordingService, RecordingError
 from service.music_detection_service import MusicDetectionService
 from service.weather_service import WeatherService, WeatherInfo
 from service.display_service import DisplayService
@@ -33,6 +34,16 @@ class NowPlaying:
 
     # Default recording duration (used if YAML value missing/invalid)
     DEFAULT_AUDIO_RECORDING_DURATION_IN_SECONDS: Final[int] = 6
+
+    # Once a song is matched, wait this long before looking it up again
+    DEFAULT_SONG_RECHECK_SECONDS: Final[int] = 25
+    # Failed lookups in a row before a playing song is replaced by the screensaver
+    MAX_IDENTIFY_MISSES: Final[int] = 3
+    # Pause between retries when the microphone is unavailable (doubles each time)
+    MIN_MICROPHONE_RETRY_SECONDS: Final[int] = 5
+    MAX_MICROPHONE_RETRY_SECONDS: Final[int] = 60
+    # Pause after an unexpected error so a persistent fault can't spin the main loop
+    ERROR_PAUSE_SECONDS: Final[int] = 5
 
     SUPPORTED_SAMPLING_RATE_BY_MUSIC_DETECTION_MODEL: Final[int] = 16000
 
@@ -69,6 +80,16 @@ class NowPlaying:
                 f"falling back to {NowPlaying.DEFAULT_AUDIO_RECORDING_DURATION_IN_SECONDS}s"
             )
             self._audio_recording_duration = NowPlaying.DEFAULT_AUDIO_RECORDING_DURATION_IN_SECONDS
+
+        self._song_recheck_seconds: int = self._read_song_recheck_seconds()
+        self._next_song_check: float = 0.0  # time.monotonic() value
+        self._identify_misses: int = 0
+        self._current_song: Optional[SongInfo] = None
+        self._microphone_retry_seconds: int = 0
+
+        # The main loop, buttons, watchers and image worker all draw to the display
+        self._display_lock = threading.RLock()
+        self._config_lock = threading.Lock()
 
         # Core services
         self._audio_recording_service: AudioRecordingService = AudioRecordingService(
@@ -119,13 +140,28 @@ class NowPlaying:
                 reason = self._bg_refresh_queue.get()
                 try:
                     self._logger.debug("Processing queued AI background refresh (%s)", reason)
-                    self._ai_bg.refresh_background_if_needed()
+                    self._refresh_background_and_redraw()
                 except Exception as e:
                     self._logger.warning(f"Background refresh worker failed ({reason}): {e}")
                 finally:
                     self._bg_refresh_queue.task_done()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_background_and_redraw(self) -> None:
+        if self._ai_bg_fallback_mode:
+            return
+        if not self._ai_bg.refresh_background_if_needed():
+            return
+        weather_info = self._weather_service.get_weather_info()
+        with self._display_lock:
+            # Music may have started, or AI images been turned off, while we were generating
+            if self._ai_bg_fallback_mode or self._state_manager.get_state().current != DisplayState.SCREENSAVER:
+                return
+            self._set_screensaver_state_and_update_display(weather_info, show_ai_dot=self._should_show_ai_dot())
+
+    def _background_refresh_in_progress(self) -> bool:
+        return self._bg_refresh_queue.unfinished_tasks > 0
 
     def _queue_background_refresh(self, reason: str) -> None:
         try:
@@ -170,13 +206,33 @@ class NowPlaying:
                     time.sleep(max(1, int(self._audio_recording_duration)))
                     continue
                 audio, is_music_detected = self._record_audio_and_detect_music()
+                self._microphone_retry_seconds = 0
                 if is_music_detected:
                     self._handle_music_detected(audio)
                 else:
+                    self._next_song_check = 0.0  # a gap often means a new song, so check straight away
                     self._handle_no_music_detected()
+            except RecordingError as e:
+                self._handle_microphone_unavailable(e)
             except Exception as e:
                 self._logger.error(f"Error occurred: {e}")
                 self._logger.error(traceback.format_exc())
+                time.sleep(NowPlaying.ERROR_PAUSE_SECONDS)
+
+    def _handle_microphone_unavailable(self, error: Exception) -> None:
+        """Keep the weather screen going while we wait for the microphone to come back."""
+        self._microphone_retry_seconds = min(
+            NowPlaying.MAX_MICROPHONE_RETRY_SECONDS,
+            max(NowPlaying.MIN_MICROPHONE_RETRY_SECONDS, self._microphone_retry_seconds * 2),
+        )
+        self._logger.warning("Microphone unavailable, retrying in %ss: %s", self._microphone_retry_seconds, error)
+        self._next_song_check = 0.0
+        try:
+            self._handle_no_music_detected()
+        except Exception as e:
+            self._logger.warning(f"Screensaver update failed while microphone is unavailable: {e}")
+        time.sleep(self._microphone_retry_seconds)
+        self._audio_recording_service.reconnect()
 
     # --- Audio pipeline ---
     def _record_audio_and_detect_music(self) -> Tuple[np.ndarray, bool]:
@@ -192,16 +248,27 @@ class NowPlaying:
         return audio, is_music_detected
 
     def _handle_music_detected(self, audio: np.ndarray) -> None:
+        self._state_manager.update_last_music_detected_time()
+        is_playing = self._state_manager.get_state().current == DisplayState.PLAYING
+        if is_playing and time.monotonic() < self._next_song_check:
+            return
+
         song_info = self._trigger_song_identify(audio)
-        if (
-            song_info
-            and (
-                self._state_manager.get_state().current != DisplayState.PLAYING
-                or self._state_manager.music_still_playing_but_different_song_identified(song_info.title)
+        if song_info:
+            self._identify_misses = 0
+            self._next_song_check = time.monotonic() + self._song_recheck_seconds
+            if not is_playing or self._state_manager.music_still_playing_but_different_song_identified(song_info.title):
+                self._set_playing_state_and_update_display(song_info)
+            return
+
+        self._identify_misses += 1
+        if is_playing and self._identify_misses < NowPlaying.MAX_IDENTIFY_MISSES:
+            self._logger.info(
+                "Song lookup missed (%s of %s); keeping the current song on screen.",
+                self._identify_misses,
+                NowPlaying.MAX_IDENTIFY_MISSES,
             )
-        ):
-            self._set_playing_state_and_update_display(song_info)
-        elif not song_info:
+        else:
             # Music is present but no match; show weather/screensaver immediately instead of staying blank
             try:
                 fallback_path = None
@@ -223,7 +290,6 @@ class NowPlaying:
                     )
             except Exception as e:
                 self._logger.warning(f"Screensaver fallback after identify miss failed: {e}")
-        self._state_manager.update_last_music_detected_time()
 
     def _trigger_song_identify(self, audio: np.ndarray) -> SongInfo:
         int16_audio = AudioProcessingUtils.float32_to_int16(audio)
@@ -236,11 +302,13 @@ class NowPlaying:
 
     def _set_playing_state_and_update_display(self, song_info: SongInfo) -> None:
         self._refresh_toggle_state_if_changed()
-        if self._state_manager.should_clean_display():
-            self._clean_display_and_set_clean_state()
-        self._state_manager.set_playing_state(song_info.title, song_info.artist)
-        self._display_service.update_display_to_playing(song_info)
-        self._state_manager.increase_image_counter()
+        with self._display_lock:
+            if self._state_manager.should_clean_display():
+                self._clean_display_and_set_clean_state()
+            self._current_song = song_info
+            self._state_manager.set_playing_state(song_info.title, song_info.artist)
+            self._display_service.update_display_to_playing(song_info)
+            self._state_manager.increase_image_counter()
 
     def _should_show_ai_dot(self) -> bool:
         # Only show the red indicator when AI generation is disabled in admin settings.
@@ -250,16 +318,14 @@ class NowPlaying:
     def _handle_no_music_detected(self) -> None:
         """
         When no music is detected:
-        1) Opportunistically refresh the AI background image if its TTL has expired.
+        1) If the AI background image is due for a refresh, queue it. It is generated in the
+           background, so listening continues, and shown when ready.
         2) If screensaver should be shown/updated (first time or stale), fetch weather and render.
         """
         # (1) Optionally generate a fresh AI background image (if not forcing fallback).
         if not self._ai_bg_fallback_mode:
-            try:
-                self._ai_bg.refresh_background_if_needed()
-            except Exception as e:
-                # Non-fatal: we still proceed with weather rendering
-                self._logger.warning(f"AI background refresh skipped: {e}")
+            if self._ai_bg.needs_refresh() and not self._background_refresh_in_progress():
+                self._queue_background_refresh("no_music")
         else:
             self._logger.info("AI background generation is currently forced off; using fallbacks.")
 
@@ -267,7 +333,11 @@ class NowPlaying:
         if (
             self._state_manager.get_state().current != DisplayState.SCREENSAVER
             and self._state_manager.no_music_detected_for_more_than_a_minute()
-        ) or self._state_manager.screensaver_still_up_but_weather_info_outdated():
+        ) or (
+            # If a new image is on its way, let that redraw update the weather too
+            not self._background_refresh_in_progress()
+            and self._state_manager.screensaver_still_up_but_weather_info_outdated()
+        ):
             weather_info = self._weather_service.get_weather_info()
             # Determine whether to force a time-relevant fallback image and show the indicator dot
             fallback_path = None
@@ -289,28 +359,24 @@ class NowPlaying:
 
     def _set_screensaver_state_and_update_display(self, weather_info: WeatherInfo, show_ai_dot: bool = False, fallback_image_path: Optional[str] = None) -> None:
         self._refresh_toggle_state_if_changed()
-        if self._state_manager.should_clean_display():
-            self._clean_display_and_set_clean_state()
-        self._state_manager.set_screensaver_state(weather_info)
-        # Pass through whether to render the small red dot and an optional fallback image override
-        self._logger.info(f"Updating screensaver display: show_ai_dot={show_ai_dot}, fallback_image_path={fallback_image_path}")
-        self._display_service.update_display_to_screensaver(weather_info, show_ai_dot=show_ai_dot, fallback_image_path=fallback_image_path)
-        self._state_manager.increase_image_counter()
+        with self._display_lock:
+            if self._state_manager.should_clean_display():
+                self._clean_display_and_set_clean_state()
+            self._state_manager.set_screensaver_state(weather_info)
+            # Pass through whether to render the small red dot and an optional fallback image override
+            self._logger.info(f"Updating screensaver display: show_ai_dot={show_ai_dot}, fallback_image_path={fallback_image_path}")
+            self._display_service.update_display_to_screensaver(weather_info, show_ai_dot=show_ai_dot, fallback_image_path=fallback_image_path)
+            self._state_manager.increase_image_counter()
 
     def _redraw_current_display(self) -> None:
+        with self._display_lock:
+            self._redraw_current_display_locked()
+
+    def _redraw_current_display_locked(self) -> None:
         try:
             current_state = self._state_manager.get_state().current
-            if current_state == DisplayState.PLAYING:
-                playing_state = self._state_manager.get_playing_state()
-                from service.song_identify_service import SongInfo
-                song_info = SongInfo(
-                    title=playing_state.song_title,
-                    artist=playing_state.song_artist,
-                    album=None,
-                    release_year=None,
-                    album_art=None,
-                )
-                self._display_service.update_display_to_playing(song_info)
+            if current_state == DisplayState.PLAYING and self._current_song:
+                self._display_service.update_display_to_playing(self._current_song)
             elif current_state == DisplayState.SCREENSAVER:
                 weather_info = self._weather_service.get_weather_info()
                 fallback_path = None
@@ -332,8 +398,9 @@ class NowPlaying:
         sys.exit(0)
 
     def _clean_display_and_set_clean_state(self) -> None:
-        self._display_service.clean_display()
-        self._state_manager.set_clean_state()
+        with self._display_lock:
+            self._display_service.clean_display()
+            self._state_manager.set_clean_state()
 
     def _setup_buttons(self) -> None:
         chip = gpiodevice.find_chip_by_platform()
@@ -532,31 +599,7 @@ class NowPlaying:
             self._logger.info(f"Display orientation/rotation changed to: {next_state}")
             
             # Redraw the current display with the new orientation
-            current_state = self._state_manager.get_state().current
-            if current_state == DisplayState.PLAYING:
-                # Redraw the playing screen
-                playing_state = self._state_manager.get_playing_state()
-                # Create minimal SongInfo from stored state
-                from service.song_identify_service import SongInfo
-                song_info = SongInfo(
-                    title=playing_state.song_title,
-                    artist=playing_state.song_artist,
-                    album=None,
-                    release_year=None,
-                    album_art=None
-                )
-                self._display_service.update_display_to_playing(song_info)
-            elif current_state == DisplayState.SCREENSAVER:
-                # Redraw the screensaver with current weather
-                weather_info = self._weather_service.get_weather_info()
-                fallback_path = None
-                show_dot = self._should_show_ai_dot()
-                try:
-                    if self._ai_bg_fallback_mode:
-                        fallback_path = self._ai_bg.get_fallback_path()
-                except Exception:
-                    fallback_path = None
-                self._display_service.update_display_to_screensaver(weather_info, show_ai_dot=show_dot, fallback_image_path=fallback_path)
+            self._redraw_current_display()
         except Exception as e:
             self._logger.error(f"Error toggling orientation: {e}")
             self._logger.error(traceback.format_exc())
@@ -601,8 +644,35 @@ class NowPlaying:
         except Exception as e:
             self._logger.warning(f"Config refresh error: {e}")
 
-    def _apply_runtime_config_updates(self) -> None:
+    def _read_song_recheck_seconds(self) -> int:
+        cfg_audio = self._config.get("audio", {}) if isinstance(self._config.get("audio", {}), dict) else {}
         try:
+            return max(0, int(cfg_audio.get("song_recheck_seconds", NowPlaying.DEFAULT_SONG_RECHECK_SECONDS)))
+        except (ValueError, TypeError):
+            return NowPlaying.DEFAULT_SONG_RECHECK_SECONDS
+
+    def _apply_ai_and_weather_settings(self, previous_config: dict) -> None:
+        if self._config.get("weather") != previous_config.get("weather"):
+            self._weather_service.reload_settings()
+
+        ai_sections = ("openai", "weather", "image", "lighting", "display")
+        if all(self._config.get(name) == previous_config.get(name) for name in ai_sections):
+            return
+        updated = AIBackgroundService()
+        updated.inherit_refresh_state(self._ai_bg)
+        self._ai_bg = updated
+        self._logger.info("Applied updated AI image and weather settings")
+        if not self._ai_bg_fallback_mode and updated.needs_refresh():
+            self._queue_background_refresh("settings_changed")
+
+    def _apply_runtime_config_updates(self) -> None:
+        # Called by both the main loop and the config watcher
+        with self._config_lock:
+            self._apply_runtime_config_updates_locked()
+
+    def _apply_runtime_config_updates_locked(self) -> None:
+        try:
+            previous_config = copy.deepcopy(self._config)
             self._config = Config().get_config()
             self._display_service.reload_display_settings()
 
@@ -624,6 +694,9 @@ class NowPlaying:
                     updated_duration,
                 )
                 self._audio_recording_duration = updated_duration
+
+            self._song_recheck_seconds = self._read_song_recheck_seconds()
+            self._apply_ai_and_weather_settings(previous_config)
 
             self._logger.info("Applied runtime display settings update from config store")
         except Exception as e:

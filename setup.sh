@@ -41,7 +41,7 @@ echo "==> Upgrading pip in the virtual environment..."
 pip install --upgrade pip && echo "✔ Pip upgraded successfully."
 
 echo "==> Installing required Python packages..."
-pip3 install -r requirements.txt --upgrade && echo "✔ Python packages installed successfully."
+pip3 install -r requirements.txt && echo "✔ Python packages installed successfully."
 
 echo "==> Setting up configuration, resources and log directories..."
 if ! [ -d "${install_path}/config" ]; then

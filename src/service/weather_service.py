@@ -28,6 +28,11 @@ class WeatherService:
         except Exception:
             self._cached_info = None
 
+    def reload_settings(self) -> None:
+        """Pick up a new location or API key, and fetch again rather than showing the old weather."""
+        self._config = Config().get_config()
+        self._cached_info = None
+
     def _build_request_url(self) -> str:
         base_url = "https://api.openweathermap.org/data/2.5/weather"
         api_key = self._config['weather']['openweathermap_api_key']

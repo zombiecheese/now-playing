@@ -22,8 +22,8 @@ git reset --hard origin/main
 
 install_path=$(pwd)
 source "${install_path}/venv/bin/activate" && echo "✔ Virtual environment activated."
-echo "==> upgrading required Python packages..."
-pip3 install -r requirements.txt --upgrade && echo "✔ Python packages installed successfully."
+echo "==> installing the pinned Python packages..."
+pip3 install -r requirements.txt && echo "✔ Python packages installed successfully." || echo "⚠ Some packages could not be installed; keeping the versions already there." >&2
 echo "==> restarting now-playing service..."
 sudo cp "${install_path}/now-playing.service" /etc/systemd/system/
 if [ -f "${install_path}/now-playing-web.service" ]; then

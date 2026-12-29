@@ -15,11 +15,10 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 from PIL import Image
 
@@ -83,6 +82,21 @@ def weather_category(weather_payload: Optional[dict]) -> Optional[str]:
     return None
 
 
+def write_image_atomic(destination: Union[str, Path], content: bytes) -> None:
+    """Write via a temp file so a reader (or a power cut) never sees a partial image."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.chmod(temp_name, 0o644)
+        os.replace(temp_name, destination)
+    except BaseException:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+
+
 class AIImageCache:
     def __init__(
         self,
@@ -123,7 +137,7 @@ class AIImageCache:
                 self._logger.warning("Discarding unreadable cached AI background: %s", key)
                 cached.unlink(missing_ok=True)
                 return False
-            self._copy_atomic(cached, Path(output_path))
+            write_image_atomic(output_path, cached.read_bytes())
             os.utime(cached, (time.time(), created))
             return True
         except OSError as e:
@@ -139,7 +153,7 @@ class AIImageCache:
             if not self._is_valid_image(source):
                 self._logger.warning("Not caching AI background %s: image is unreadable", key)
                 return
-            self._copy_atomic(source, self._dir / f"{key}.png")
+            write_image_atomic(self._dir / f"{key}.png", source.read_bytes())
             self._prune()
             self._logger.info("Cached AI background: %s", key)
         except OSError as e:
@@ -167,20 +181,6 @@ class AIImageCache:
             return True
         except Exception:
             return False
-
-    @staticmethod
-    def _copy_atomic(source: Path, destination: Path) -> None:
-        """Copy via a temp file so a reader (or a power cut) never sees a partial image."""
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_name = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
-        os.close(fd)
-        try:
-            shutil.copyfile(source, temp_name)
-            os.chmod(temp_name, 0o644)
-            os.replace(temp_name, destination)
-        except BaseException:
-            Path(temp_name).unlink(missing_ok=True)
-            raise
 
 
 def cache_stats(cache_dir: Path = AI_IMAGE_CACHE_DIR) -> Dict[str, int]:

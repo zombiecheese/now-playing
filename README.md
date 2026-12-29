@@ -77,7 +77,7 @@ The display immediately redraws with the new orientation, and your preference is
   - Time of day is grouped into: day, twilight (within 45 minutes of sunrise or sunset), night
   - Clear and partly cloudy nights also get a full, half or no moon, matching the real phase; the moon is left out on other nights
   - Changing the style, model, location, lighting text or orientation creates new images rather than reusing old ones
-  - Images are kept for 30 days, up to 60 images, in `config/ai_image_cache/`. Change this or turn it off in **Display & Image** in the admin portal (restart the app to apply), and clear saved images under **Cache Health**
+  - Images are kept for 30 days, up to 60 images, in `config/ai_image_cache/`. Change this or turn it off in **Display & Image** in the admin portal and clear saved images under **Cache Health**
 - **Fallback Support**: Automatically falls back to static images if API is unavailable or disabled
 - **Provider Flexibility**: Supports OpenAI image models (DALL-E 2/3, GPT-Image variants) and Pixazo text-to-image generation
 - **Orientation-Aware**: Generates images in the appropriate aspect ratio for your display orientation
@@ -252,6 +252,13 @@ Notes:
 - **Use Current Generated** is only shown while **Enable AI image generation** is enabled
 - After restarting services, the web API can take a short moment to accept connections; refresh after a few seconds if needed
 
+**Admin token:** the first time you open the portal it asks you to create an admin token (at least 8 characters), and nothing else works until you do. Each browser asks for it once. If you forget it, clear it on the Pi and create a new one:
+
+```bash
+  cd now-playing
+  venv/bin/python3 -c "import sys; sys.path.insert(0, 'src'); from settings_store import SettingsStore as S; c = S().load_config(); c['web_interface']['admin_token'] = ''; S().save_config(c)"
+```
+
 Recommended portal workflow:
 1. Set runtime toggles in **General** (music detection, AI generation)
 2. Choose orientation context in **Orientation-Specific** before adjusting offsets
@@ -271,13 +278,21 @@ The `update.sh` script makes updating your installation simple and safe:
 - Stops both services
 - Fetches the latest code from the GitHub repository
 - Resets your installation to the latest version (preserves the SQLite settings database and cache files)
-- Updates Python dependencies to their latest versions
+- Installs the pinned Python package versions from `requirements.txt`
 - Reinstalls unit files, reapplies runtime unit fields (ExecStart/WorkingDirectory/User/Group), and restarts both services
 
 **Important Notes:**
 - Your SQLite settings database is preserved
 - Must be run as a regular user (not root)
 - Requires an active internet connection
+
+### 🧪 Tests
+
+The tests need no Pi hardware, API keys or network, and don't touch your settings:
+
+```bash
+  python3 -m unittest discover -s tests
+```
 
 ### 🔁 Systemd Services
 

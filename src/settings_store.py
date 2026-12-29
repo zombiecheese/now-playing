@@ -1,8 +1,9 @@
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 try:
     import yaml  # type: ignore
@@ -67,11 +68,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "background_refresh_seconds": 3600,
         "timezone": "Australia/Melbourne",
     },
-    "orchestrator": {
-        "debounce_seconds": 30,
-        "cache_ttl_seconds": 86400,
-        "cache_size": 512,
-    },
     "log": {
         "log_file_path": "log/now_playing.log",
     },
@@ -109,6 +105,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "audio": {
         "recording_duration_seconds": 5,
+        "song_recheck_seconds": 25,
         "debugaudio": False,
         "debugaudio_path": "debug_audio",
         "gain_db": 10.0,
@@ -129,12 +126,17 @@ class SettingsStore(metaclass=SingletonMeta):
         self._database_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self._database_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 5000")
+            connection.execute("PRAGMA journal_mode = WAL")
+            with connection:
+                yield connection
+        finally:
+            connection.close()  # sqlite3's own context manager doesn't close
 
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
@@ -142,15 +144,6 @@ class SettingsStore(metaclass=SingletonMeta):
                 """
                 CREATE TABLE IF NOT EXISTS documents (
                     name TEXT PRIMARY KEY,
-                    payload TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS enrichment_cache (
-                    cache_key TEXT PRIMARY KEY,
                     payload TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -296,72 +289,6 @@ class SettingsStore(metaclass=SingletonMeta):
 
         return backup_path
 
-    def load_enrichment_cache_entry(self, cache_key: str, ttl_seconds: int) -> Optional[Dict[str, Any]]:
-        if not cache_key or ttl_seconds <= 0:
-            return None
-
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT payload, updated_at FROM enrichment_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
-            if row is None:
-                return None
-
-            try:
-                updated_at = datetime.fromisoformat(str(row["updated_at"]))
-                if updated_at.tzinfo is None:
-                    updated_at = updated_at.replace(tzinfo=timezone.utc)
-                age_seconds = (datetime.now(timezone.utc) - updated_at).total_seconds()
-                if age_seconds > ttl_seconds:
-                    connection.execute("DELETE FROM enrichment_cache WHERE cache_key = ?", (cache_key,))
-                    connection.commit()
-                    return None
-            except Exception:
-                connection.execute("DELETE FROM enrichment_cache WHERE cache_key = ?", (cache_key,))
-                connection.commit()
-                return None
-
-            try:
-                payload = json.loads(row["payload"])
-            except Exception:
-                return None
-            return payload if isinstance(payload, dict) else None
-
-    def save_enrichment_cache_entry(self, cache_key: str, payload: Dict[str, Any], max_entries: int) -> None:
-        if not cache_key or not isinstance(payload, dict) or max_entries <= 0:
-            return
-
-        payload_json = json.dumps(payload, ensure_ascii=False)
-        updated_at = self._utc_now()
-
-        with self._connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO enrichment_cache (cache_key, payload, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    payload = excluded.payload,
-                    updated_at = excluded.updated_at
-                """,
-                (cache_key, payload_json, updated_at),
-            )
-
-            row = connection.execute("SELECT COUNT(*) AS count FROM enrichment_cache").fetchone()
-            total_entries = int(row["count"] if row is not None else 0)
-            excess_entries = total_entries - max_entries
-            if excess_entries > 0:
-                stale_rows = connection.execute(
-                    "SELECT cache_key FROM enrichment_cache ORDER BY updated_at ASC LIMIT ?",
-                    (excess_entries,),
-                ).fetchall()
-                for stale_row in stale_rows:
-                    connection.execute(
-                        "DELETE FROM enrichment_cache WHERE cache_key = ?",
-                        (stale_row["cache_key"],),
-                    )
-            connection.commit()
-
     def load_weather_cache(self) -> Optional[Dict[str, Any]]:
         row = self._read_document_row(WEATHER_CACHE_DOCUMENT)
         if row is None:
@@ -384,17 +311,3 @@ class SettingsStore(metaclass=SingletonMeta):
         if row is None:
             return None
         return str(row["updated_at"])
-
-    def enrichment_cache_stats(self) -> Dict[str, Any]:
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT COUNT(*) AS count, MIN(updated_at) AS oldest, MAX(updated_at) AS newest FROM enrichment_cache"
-            ).fetchone()
-            count = int(row["count"] if row is not None else 0)
-            oldest = str(row["oldest"]) if row is not None and row["oldest"] is not None else None
-            newest = str(row["newest"]) if row is not None and row["newest"] is not None else None
-            return {
-                "entry_count": count,
-                "oldest_updated_at": oldest,
-                "newest_updated_at": newest,
-            }
