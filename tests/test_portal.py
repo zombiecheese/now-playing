@@ -75,6 +75,12 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(self.call("/api/config-options", {"web_admin_token": "short"}, TOKEN)[0], 400)
         self.assertEqual(self.call("/api/cache-stats", token=TOKEN)[0], 200)
 
+    def test_extreme_weather_can_be_previewed(self):
+        self.call("/api/setup-token", {"token": TOKEN})
+        for choice, expected in (("extreme-heat", True), ("extreme-cold", True), ("", False), ("nonsense", False)):
+            prompt = self.call("/api/preview-prompt", {"preview_weather": choice}, TOKEN)[1]["prompt"]
+            self.assertEqual("apocalypse" in prompt, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

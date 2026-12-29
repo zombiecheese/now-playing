@@ -52,6 +52,29 @@ MOON_PROMPTS = {
     "none": "Do not show a moon in the night sky.",
 }
 
+# Weather is always fetched in Celsius, wherever the display is
+EXTREME_HEAT_ABOVE_C = 40.0  # 104°F
+EXTREME_COLD_BELOW_C = 3.0  # 37.4°F
+# These replace the weather description. No people, both for taste and so providers don't refuse.
+EXTREME_WEATHER_PROMPTS = {
+    "extreme-heat": (
+        "Show the city as an absurdly exaggerated, brutal heat apocalypse: the whole area is on fire and decimated by heat. "
+        "Towering walls of flame and firestorms engulf the skyline, landmark buildings are charred, gutted and collapsing, "
+        "steel and glass sag and melt, train tracks buckle and glow red hot, roads crack open into molten rivers, trees are "
+        "burning black skeletons, and embers, ash and thick smoke choke a blood-red sky. "
+        "The city is deserted, with no people or animals. The fire and devastation must dominate the whole image, "
+        "and their glow takes priority over any other lighting instructions."
+    ),
+    "extreme-cold": (
+        "Show the city as an absurdly exaggerated, brutal ice apocalypse: the whole area is frozen solid and crushed by ice. "
+        "Landmark buildings are entombed in thick jagged ice and splitting apart, enormous icicles hang like blades, glaciers "
+        "grind through the streets, trains are frozen mid-journey under giant ice spikes and deep snowdrifts, and a savage "
+        "blizzard tears across a pale, lifeless sky. "
+        "The city is deserted, with no people or animals. The ice and devastation must dominate the whole image, "
+        "and their cold blue-white glare takes priority over any other lighting instructions."
+    ),
+}
+
 
 class AIBackgroundService:
 
@@ -143,6 +166,7 @@ class AIBackgroundService:
         self._client: Optional[OpenAI] = None
         self._last_refresh: Optional[datetime.datetime] = None
         self._last_attempt: Optional[datetime.datetime] = None
+        self.simulated_extreme: Optional[str] = None  # lets the portal preview an extreme weather scene
         self._showing_ai_image = False  # False while the output is a fallback image
 
         # Cached per-refresh context (to avoid duplicate decisions/network calls)
@@ -476,12 +500,31 @@ class AIBackgroundService:
                     return "twilight"
         return "day" if is_day else "night"
 
+    def _extreme_weather(self) -> Optional[str]:
+        """Returns "extreme-heat", "extreme-cold" or None, from the actual (not "feels like") temperature."""
+        if self.simulated_extreme:
+            return self.simulated_extreme
+        raw = (self._weather_cache or {}).get("raw") or {}
+        try:
+            temperature = float(raw["main"]["temp"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if temperature > EXTREME_HEAT_ABOVE_C:
+            return "extreme-heat"
+        if temperature < EXTREME_COLD_BELOW_C:
+            return "extreme-cold"
+        return None
+
+    def _scene_weather(self) -> Optional[str]:
+        """The weather the picture shows. Extremes take over from rain, cloud and so on."""
+        return self._extreme_weather() or weather_category((self._weather_cache or {}).get("raw"))
+
     def _visible_moon(self) -> str:
         """
         Returns "full", "half" or "none" for tonight's sky. The moon is only shown
         when the sky is clear enough, so cloudy nights don't need an image per phase.
         """
-        weather = weather_category((self._weather_cache or {}).get("raw"))
+        weather = self._scene_weather()
         if weather not in ("clear", "partly-cloudy"):
             return "none"
         return moon_type(datetime.datetime.now(datetime.timezone.utc))
@@ -491,7 +534,7 @@ class AIBackgroundService:
         Cache key for the current conditions, or None if the weather is unknown
         (an image made without real weather shouldn't be reused as if it had some).
         """
-        weather = weather_category((self._weather_cache or {}).get("raw"))
+        weather = self._scene_weather()
         if weather is None:
             return None
         period = self._time_period()
@@ -969,10 +1012,16 @@ class AIBackgroundService:
         style_txt = self._prompt_style or "80 anime style"
         lighting_txt = self._lighting_instructions()
 
+        extreme = self._extreme_weather()
+        if extreme:
+            weather_txt = f"Set the scene at the current time of day. {EXTREME_WEATHER_PROMPTS[extreme]} "
+        else:
+            weather_txt = f"Set the scene at the current time of day with accurate local weather: {weather_desc}. "
+
         # Compose the prompt
         return (
             f"Generate an image in an {style_txt} style of location accurate {city} architecture with no signage. "
-            f"Set the scene at the current time of day with accurate local weather: {weather_desc}. "
+            f"{weather_txt}"
             f"{astro} {lighting_txt}"
             f" Incorporate the area's local train system and accurate city skyline into the composition and ensure that the major details are cropped within a centered 480px wide area."
         )
