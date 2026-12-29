@@ -1,10 +1,12 @@
 import argparse
 import base64
 import binascii
+import hmac
 import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from collections import deque
@@ -27,6 +29,14 @@ from service.ai_image_cache import DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_IMAGES, cac
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_STORE = SettingsStore()
 MASKED_SECRET_VALUE = "********"
+MIN_ADMIN_TOKEN_LENGTH = 8
+SECRET_CONFIG_PATHS = (
+  ("web_interface", "admin_token"),
+  ("openai", "api_key"),
+  ("openai", "pixazo_api_key"),
+  ("weather", "openweathermap_api_key"),
+)
+SETUP_TOKEN_LOCK = threading.Lock()
 FALLBACK_UPLOAD_DIR = PROJECT_ROOT / "config" / "fallback_uploads"
 TEST_AI_PREVIEW_PATH = PROJECT_ROOT / "config" / "test_ai_preview.png"
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -54,6 +64,7 @@ DEFAULT_WEATHER_TIMEZONE = str(_default_config_value(("weather", "timezone"), "A
 DEFAULT_WEATHER_BACKGROUND_IMAGE = str(_default_config_value(("display", "weather_background_image"), "resources/ai_screensaver.png"))
 DEFAULT_OPENAI_MODEL = str(_default_config_value(("openai", "model"), "gpt-image-1-mini"))
 DEFAULT_OPENAI_PROMPT_STYLE = str(_default_config_value(("openai", "prompt_style"), "80s anime"))
+DEFAULT_SONG_RECHECK_SECONDS = int(_default_config_value(("audio", "song_recheck_seconds"), 25))
 DEFAULT_LIGHTING_DAY = str(
   _default_config_value(
     ("lighting", "day"),
@@ -815,6 +826,7 @@ HTML_PAGE = """<!doctype html>
         <div class="section-title">Audio</div>
         <div class="grid">
           <div class="field"><label>Recording Duration Seconds</label><input id="audioDuration" type="number" min="1" max="30" /></div>
+          <div class="field"><label>Song Recheck Seconds</label><input id="songRecheckSeconds" type="number" min="0" /></div>
           <div class="field"><label>Audio Gain (dB)</label><input id="audioGainDb" type="range" min="-20" max="20" step="0.1" /></div>
         </div>
 
@@ -956,11 +968,8 @@ HTML_PAGE = """<!doctype html>
           <div class="field"><label>Geo Coordinates</label><input id="geoCoordinates" /></div>
         </div>
 
-        <div class="section-title">Processing & Logs</div>
+        <div class="section-title">Logs</div>
         <div class="grid">
-          <div class="field"><label>Debounce Seconds</label><input id="debounceSeconds" type="number" min="0" /></div>
-          <div class="field"><label>Cache TTL Seconds</label><input id="cacheTtlSeconds" type="number" min="0" /></div>
-          <div class="field"><label>Cache Size</label><input id="cacheSize" type="number" min="0" /></div>
           <div class="field"><label>Log File Path</label><input id="logFilePath" /></div>
         </div>
 
@@ -1032,6 +1041,7 @@ HTML_PAGE = """<!doctype html>
       weatherTimezone: document.getElementById("weatherTimezone"),
       weatherBg: document.getElementById("weatherBg"),
       audioDuration: document.getElementById("audioDuration"),
+      songRecheckSeconds: document.getElementById("songRecheckSeconds"),
       audioGainDb: document.getElementById("audioGainDb"),
       debugAudioEnabled: document.getElementById("debugAudioEnabled"),
       debugAudioPath: document.getElementById("debugAudioPath"),
@@ -1092,9 +1102,6 @@ HTML_PAGE = """<!doctype html>
       fallbackNightLandscape: document.getElementById("fallbackNightLandscape"),
       weatherApiKey: document.getElementById("weatherApiKey"),
       geoCoordinates: document.getElementById("geoCoordinates"),
-      debounceSeconds: document.getElementById("debounceSeconds"),
-      cacheTtlSeconds: document.getElementById("cacheTtlSeconds"),
-      cacheSize: document.getElementById("cacheSize"),
       logFilePath: document.getElementById("logFilePath"),
       lightingDay: document.getElementById("lightingDay"),
       lightingTwilight: document.getElementById("lightingTwilight"),
@@ -1112,6 +1119,7 @@ HTML_PAGE = """<!doctype html>
     const tabButtons = new Map();
     let activateTabFn = null;
     let portalToken = "";
+    let tokenSetupDeclined = false;
     let eventSource = null;
     let eventRefreshTimer = null;
     let restartInFlight = false;
@@ -1149,6 +1157,43 @@ HTML_PAGE = """<!doctype html>
       return portalToken;
     }
 
+    // For <img>, <audio> and EventSource URLs, which can't send the token header
+    function withToken(url) {
+      if (!portalToken) {
+        return url;
+      }
+      return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(portalToken);
+    }
+
+    async function createPortalToken() {
+      if (tokenSetupDeclined) {
+        return false;
+      }
+      let message = 'Protect this portal: create an admin token (at least 8 characters). You will need it in each browser you use.';
+      while (true) {
+        const entered = window.prompt(message);
+        if (entered === null) {
+          tokenSetupDeclined = true;
+          return false;
+        }
+        const res = await fetch('/api/setup-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: entered.trim() })
+        });
+        if (res.ok) {
+          portalToken = entered.trim();
+          updateStoredPortalToken();
+          return true;
+        }
+        if (res.status === 401) {
+          return Boolean(ensurePortalToken(true));  // someone else has just set one
+        }
+        const data = await res.json();
+        message = data.error || 'That token was not accepted. Try another.';
+      }
+    }
+
     async function apiFetch(url, options = {}) {
       const headers = Object.assign({}, options.headers || {});
       if (portalToken) {
@@ -1156,11 +1201,17 @@ HTML_PAGE = """<!doctype html>
       }
 
       let res = await fetch(url, Object.assign({}, options, { headers }));
-      if (res.status !== 401) {
+      if (res.status === 403) {
+        const data = await res.clone().json().catch(() => ({}));
+        if (!data.setup_required || !(await createPortalToken())) {
+          return res;
+        }
+      } else if (res.status === 401) {
+        ensurePortalToken(true);
+      } else {
         return res;
       }
 
-      ensurePortalToken(true);
       if (!portalToken) {
         return res;
       }
@@ -1354,6 +1405,7 @@ HTML_PAGE = """<!doctype html>
       fields.weatherTimezone.value = data.weather_timezone || "Australia/Melbourne";
       fields.weatherBg.value = data.display_weather_background || "resources/ai_screensaver.png";
       fields.audioDuration.value = data.audio_recording_duration_seconds ?? 5;
+      fields.songRecheckSeconds.value = data.song_recheck_seconds ?? 25;
       fields.audioGainDb.value = data.audio_gain_db ?? 0;
       fields.debugAudioEnabled.checked = !!data.debug_audio_enabled;
       fields.debugAudioPath.value = data.debug_audio_path || "";
@@ -1414,9 +1466,6 @@ HTML_PAGE = """<!doctype html>
       fields.fallbackNightLandscape.value = data.fallback_night_landscape || "";
       fields.weatherApiKey.value = data.weather_api_key_configured ? MASKED_SECRET_VALUE : "";
       fields.geoCoordinates.value = data.geo_coordinates || "";
-      fields.debounceSeconds.value = data.debounce_seconds ?? 30;
-      fields.cacheTtlSeconds.value = data.cache_ttl_seconds ?? 86400;
-      fields.cacheSize.value = data.cache_size ?? 512;
       fields.logFilePath.value = data.log_file_path || "";
       fields.lightingDay.value = data.lighting_day || "";
       fields.lightingTwilight.value = data.lighting_twilight || "";
@@ -1428,7 +1477,7 @@ HTML_PAGE = """<!doctype html>
       const fieldHints = {
         "Web Host": "IP/interface to bind the admin server. Use 0.0.0.0 for LAN access, or 127.0.0.1 for local-only.",
         "Web Port": "HTTP port for the admin portal. Example: 8088. Change if another service already uses this port.",
-        "Admin API Token (leave blank to keep current)": "Optional API protection token. Set once, then clients must send it for /api routes.",
+        "Admin API Token (leave blank to keep current)": "Required to use this portal. At least 8 characters. Changing it signs out other browsers.",
         "Recording Duration Seconds": "How long each microphone capture window is before detection/identify. Example: 5s is responsive; 8-10s can improve recognition in noisy rooms.",
         "Audio Gain (dB)": "Applies digital gain before analysis. Increase if captures are quiet; reduce if clipping/noise increases. Typical range: -5 to +10 dB.",
         "Debug Audio Path": "Folder to save captured debug clips when debug capture is enabled. Example: debug_audio.",
@@ -1463,9 +1512,7 @@ HTML_PAGE = """<!doctype html>
         "Selected Orientation": "Preview/edit mode for orientation-specific settings. Choose portrait or landscape before adjusting offsets.",
         "OpenWeather API Key": "API key for weather lookups. Leave as ******** to keep current value, or paste a new key.",
         "Geo Coordinates": "Latitude,longitude for weather and lighting context. Example: -37.8136,144.9631.",
-        "Debounce Seconds": "Minimum time between repeated expensive operations to prevent rapid re-triggering.",
-        "Cache TTL Seconds": "How long cached enrichment data remains valid. Example: 86400 = 24 hours.",
-        "Cache Size": "Maximum number of cached enrichment records before old entries are evicted.",
+        "Song Recheck Seconds": "How long to wait after matching a song before looking it up again. Higher values mean fewer Shazam lookups but slower song changes. 0 checks after every recording.",
         "Log File Path": "Path to the runtime log file used by event feed and troubleshooting views.",
         "Day Lighting": "Prompt guidance used for daytime generated scenes.",
         "Twilight Lighting": "Prompt guidance used around sunrise/sunset transitions.",
@@ -1920,9 +1967,7 @@ HTML_PAGE = """<!doctype html>
         fallback_night_landscape: fields.fallbackNightLandscape.value.trim(),
         weather_api_key: fields.weatherApiKey.value,
         geo_coordinates: fields.geoCoordinates.value.trim(),
-        debounce_seconds: Number(fields.debounceSeconds.value),
-        cache_ttl_seconds: Number(fields.cacheTtlSeconds.value),
-        cache_size: Number(fields.cacheSize.value),
+        song_recheck_seconds: Number(fields.songRecheckSeconds.value),
         log_file_path: fields.logFilePath.value.trim(),
         lighting_day: fields.lightingDay.value,
         lighting_twilight: fields.lightingTwilight.value,
@@ -1956,6 +2001,10 @@ HTML_PAGE = """<!doctype html>
         setStatus(data.error || "Failed to save options.", false);
         return;
       }
+      if (payload.web_admin_token && payload.web_admin_token !== MASKED_SECRET_VALUE) {
+        portalToken = payload.web_admin_token.trim();
+        updateStoredPortalToken();
+      }
       setStatus(data.message || "Options saved.", true);
       await loadImageState();
       await loadEvents();
@@ -1969,7 +2018,7 @@ HTML_PAGE = """<!doctype html>
         return;
       }
       const stamp = Date.now();
-      imageBox.innerHTML = '<img alt="current selected image" src="/current-image?t=' + stamp + '" />';
+      imageBox.innerHTML = '<img alt="current selected image" src="' + withToken('/current-image?t=' + stamp) + '" />';
     }
 
     async function loadImageState() {
@@ -2179,15 +2228,6 @@ HTML_PAGE = """<!doctype html>
       lines.push(`SQLite DB: ${data.database_path || "(unknown)"}`);
       lines.push(`DB size: ${Number(data.database_size_bytes || 0).toLocaleString()} bytes`);
 
-      const enrichment = data.enrichment_cache || {};
-      lines.push(`Enrichment entries: ${enrichment.entry_count ?? 0}`);
-      if (enrichment.newest_updated_at) {
-        lines.push(`Enrichment latest: ${enrichment.newest_updated_at}`);
-      }
-      if (enrichment.oldest_updated_at) {
-        lines.push(`Enrichment oldest: ${enrichment.oldest_updated_at}`);
-      }
-
       const aiImages = data.ai_image_cache || {};
       lines.push(`Saved AI images: ${aiImages.image_count ?? 0} (${(Number(aiImages.size_bytes || 0) / 1048576).toFixed(1)} MB)`);
 
@@ -2303,8 +2343,7 @@ HTML_PAGE = """<!doctype html>
         eventSource.close();
       }
 
-      const tokenQuery = portalToken ? ('?token=' + encodeURIComponent(portalToken)) : '';
-      eventSource = new EventSource('/api/stream' + tokenQuery);
+      eventSource = new EventSource(withToken('/api/stream'));
 
       eventSource.onmessage = (evt) => {
         try {
@@ -2389,7 +2428,7 @@ HTML_PAGE = """<!doctype html>
           return;
         }
         const stamp = Date.now();
-        renderAiTestImage('/api/test-ai-image/file?t=' + stamp, data.message || "Test image generated.");
+        renderAiTestImage(withToken('/api/test-ai-image/file?t=' + stamp), data.message || "Test image generated.");
         const previewEl = document.getElementById("promptPreview");
         if (previewEl && data.prompt) {
           previewEl.value = data.prompt;
@@ -2609,6 +2648,39 @@ def build_current_image_payload(config: Dict[str, Any], toggle: Dict[str, Any]) 
 def resolve_web_admin_token(config: Dict[str, Any]) -> str:
     web_cfg = config.get("web_interface", {}) if isinstance(config.get("web_interface", {}), dict) else {}
     return str(web_cfg.get("admin_token", "")).strip()
+
+
+def mask_config_secrets(config: Dict[str, Any]) -> Dict[str, Any]:
+  """Copy of the config that is safe to send to a browser."""
+  masked = json.loads(json.dumps(config))
+  for section, key in SECRET_CONFIG_PATHS:
+    if isinstance(masked.get(section), dict) and masked[section].get(key):
+      masked[section][key] = MASKED_SECRET_VALUE
+  return masked
+
+
+def restore_masked_secrets(submitted: Dict[str, Any], stored: Dict[str, Any]) -> Dict[str, Any]:
+  """Put stored secrets back where a submitted config has the mask. The admin token can't be removed."""
+  restored = json.loads(json.dumps(submitted))
+  for section, key in SECRET_CONFIG_PATHS:
+    stored_section = stored.get(section)
+    stored_value = stored_section.get(key, "") if isinstance(stored_section, dict) else ""
+    value = restored[section].get(key) if isinstance(restored.get(section), dict) else None
+    removes_token = key == "admin_token" and stored_value and not str(value or "").strip()
+    if value == MASKED_SECRET_VALUE or removes_token:
+      _set_nested(restored, [section, key], stored_value)
+  return restored
+
+
+def set_initial_admin_token(token: str) -> bool:
+  """Set the first admin token. Returns False if there already is one."""
+  with SETUP_TOKEN_LOCK:
+    config = load_config_data()
+    if resolve_web_admin_token(config):
+      return False
+    _set_nested(config, ["web_interface", "admin_token"], token)
+    write_config_data(config)
+    return True
 
 
 _SECRET_PATTERNS = [
@@ -2835,7 +2907,6 @@ def build_config_options(config: Dict[str, Any]) -> Dict[str, Any]:
     web_cfg = config.get("web_interface", {}) if isinstance(config.get("web_interface", {}), dict) else {}
     openai_cfg = config.get("openai", {}) if isinstance(config.get("openai", {}), dict) else {}
     audio_cfg = config.get("audio", {}) if isinstance(config.get("audio", {}), dict) else {}
-    orchestrator_cfg = config.get("orchestrator", {}) if isinstance(config.get("orchestrator", {}), dict) else {}
     log_cfg = config.get("log", {}) if isinstance(config.get("log", {}), dict) else {}
     lighting_cfg = config.get("lighting", {}) if isinstance(config.get("lighting", {}), dict) else {}
     toggle_state = load_toggle_state()
@@ -2922,9 +2993,7 @@ def build_config_options(config: Dict[str, Any]) -> Dict[str, Any]:
         "fallback_night_portrait": str(image_cfg.get("fallback_image_path_night_portrait", "")),
         "fallback_day_landscape": str(image_cfg.get("fallback_image_path_day_landscape", "")),
         "fallback_night_landscape": str(image_cfg.get("fallback_image_path_night_landscape", "")),
-        "debounce_seconds": int(orchestrator_cfg.get("debounce_seconds", 30)),
-        "cache_ttl_seconds": int(orchestrator_cfg.get("cache_ttl_seconds", 86400)),
-        "cache_size": int(orchestrator_cfg.get("cache_size", 512)),
+        "song_recheck_seconds": int(audio_cfg.get("song_recheck_seconds", DEFAULT_SONG_RECHECK_SECONDS)),
         "log_file_path": _string_with_default(log_cfg.get("log_file_path"), DEFAULT_LOG_FILE_PATH_RELATIVE),
     }
 
@@ -2950,6 +3019,8 @@ def apply_config_options(config: Dict[str, Any], options: Dict[str, Any], persis
   if isinstance(web_admin_token, str):
     web_admin_token = web_admin_token.strip()
     if web_admin_token and web_admin_token != MASKED_SECRET_VALUE:
+      if len(web_admin_token) < MIN_ADMIN_TOKEN_LENGTH:
+        raise ValueError(f"Admin token must be at least {MIN_ADMIN_TOKEN_LENGTH} characters.")
       _set_nested(updated, ["web_interface", "admin_token"], web_admin_token)
   _set_nested(updated, ["display", "width"], int(options.get("display_width", 800)))
   _set_nested(updated, ["display", "height"], int(options.get("display_height", 480)))
@@ -3041,9 +3112,7 @@ def apply_config_options(config: Dict[str, Any], options: Dict[str, Any], persis
     if api_key and api_key != MASKED_SECRET_VALUE:
       _set_nested(updated, ["openai", "api_key"], api_key)
 
-  _set_nested(updated, ["orchestrator", "debounce_seconds"], int(options.get("debounce_seconds", 30)))
-  _set_nested(updated, ["orchestrator", "cache_ttl_seconds"], int(options.get("cache_ttl_seconds", 86400)))
-  _set_nested(updated, ["orchestrator", "cache_size"], int(options.get("cache_size", 512)))
+  _set_nested(updated, ["audio", "song_recheck_seconds"], max(0, int(options.get("song_recheck_seconds", DEFAULT_SONG_RECHECK_SECONDS))))
   log_file_path = _sanitize_log_file_setting(str(options.get("log_file_path", "")))
   _set_nested(updated, ["log", "log_file_path"], _string_with_default(log_file_path, DEFAULT_LOG_FILE_PATH_RELATIVE))
 
@@ -3085,7 +3154,6 @@ def build_cache_stats_payload() -> Dict[str, Any]:
   return {
     "database_path": str(db_path),
     "database_size_bytes": int(db_size),
-    "enrichment_cache": SETTINGS_STORE.enrichment_cache_stats(),
     "ai_image_cache": ai_image_cache_stats(),
     "weather_cache": {
       "present": bool(weather_cache),
@@ -3119,13 +3187,19 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
     config = load_config_data()
     expected = resolve_web_admin_token(config)
     if not expected:
-      return True
+      if path == "/api/setup-token":
+        return True
+      self._send_json(
+        {"error": "Create an admin token to use the portal.", "setup_required": True},
+        HTTPStatus.FORBIDDEN,
+      )
+      return False
 
     provided = (self.headers.get("X-Admin-Token") or "").strip()
     if not provided:
       provided = str((query.get("token", [""]) or [""])[0]).strip()
 
-    if provided == expected:
+    if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
       return True
 
     self._send_json(
@@ -3234,7 +3308,7 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
 
       if path == "/api/config":
         try:
-          self._send_json({"config": load_config_data()})
+          self._send_json({"config": mask_config_secrets(load_config_data())})
         except Exception as exc:
           self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         return
@@ -3366,6 +3440,21 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
         content_length = int(self.headers.get("Content-Length", "0"))
         raw_payload = self.rfile.read(content_length)
         payload = json.loads(raw_payload.decode("utf-8"))
+
+        if path == "/api/setup-token":
+          # Requiring JSON stops other websites from posting here through the user's browser
+          if self.headers.get_content_type() != "application/json" or not isinstance(payload, dict):
+            self._send_json({"error": "Request must be a JSON object."}, HTTPStatus.BAD_REQUEST)
+            return
+          token = str(payload.get("token") or "").strip()
+          if len(token) < MIN_ADMIN_TOKEN_LENGTH or token == MASKED_SECRET_VALUE:
+            self._send_json({"error": f"The admin token must be at least {MIN_ADMIN_TOKEN_LENGTH} characters."}, HTTPStatus.BAD_REQUEST)
+            return
+          if not set_initial_admin_token(token):
+            self._send_json({"error": "An admin token is already set."}, HTTPStatus.CONFLICT)
+            return
+          self._send_json({"message": "Admin token created."})
+          return
 
         if path == "/api/validate-key":
           config = load_config_data()
@@ -3615,7 +3704,7 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
           return
 
         backup_path = backup_config()
-        SETTINGS_STORE.save_config(config_payload)
+        SETTINGS_STORE.save_config(restore_masked_secrets(config_payload, load_config_data()))
 
         self._send_json(
           {
