@@ -22,7 +22,7 @@ from PIL import Image
 import requests
 
 from settings_store import DEFAULT_CONFIG, SettingsStore
-from service.ai_background_service import AIBackgroundService
+from service.ai_background_service import AIBackgroundService, EXTREME_WEATHER_PROMPTS
 from service.ai_image_cache import DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_IMAGES, cache_stats as ai_image_cache_stats, clear_cache as clear_ai_image_cache
 
 
@@ -880,6 +880,7 @@ HTML_PAGE = """<!doctype html>
           </div>
           <div class="subsection">
             <div class="section-title">Prompt Preview</div>
+            <div class="field"><label>Preview Weather</label><select id="previewWeather"><option value="">Current weather</option><option value="extreme-heat">Extreme heat (40°C / 104°F and above)</option><option value="extreme-cold">Extreme cold (3°C / 37.4°F and below)</option></select></div>
             <div class="row"><button type="button" class="secondary" id="previewPromptBtn">Preview Current Prompt</button></div>
             <textarea id="promptPreview" class="meta" rows="5" readonly style="width:100%;margin-top:8px;resize:vertical;"></textarea>
           </div>
@@ -1897,6 +1898,10 @@ HTML_PAGE = """<!doctype html>
       }
     }
 
+    function collectPreviewValues() {
+      return Object.assign(collectOptionValues(), { preview_weather: document.getElementById("previewWeather").value });
+    }
+
     function collectOptionValues() {
       return {
         web_enabled: fields.webEnabled.checked,
@@ -2405,7 +2410,7 @@ HTML_PAGE = """<!doctype html>
         const res = await apiFetch("/api/preview-prompt", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(collectOptionValues())
+          body: JSON.stringify(collectPreviewValues())
         });
         const data = await res.json();
         el.value = res.ok ? (data.prompt || "") : (data.error || "Failed to load preview.");
@@ -2420,7 +2425,7 @@ HTML_PAGE = """<!doctype html>
         const res = await apiFetch("/api/test-ai-image", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(collectOptionValues())
+          body: JSON.stringify(collectPreviewValues())
         });
         const data = await res.json();
         if (!res.ok) {
@@ -2520,10 +2525,12 @@ def _build_preview_prompt_fallback(config: Dict[str, Any]) -> str:
   ).strip()
 
 
-def _build_preview_prompt(config: Dict[str, Any]) -> str:
+def _build_preview_prompt(config: Dict[str, Any], simulated_extreme: Any = None) -> str:
   # Keep prompt preview behavior aligned with runtime AI prompt generation logic.
   try:
     ai_service = AIBackgroundService(config_override=config, output_override=str(TEST_AI_PREVIEW_PATH))
+    if simulated_extreme in EXTREME_WEATHER_PROMPTS:
+      ai_service.simulated_extreme = simulated_extreme
     ai_service._prepare_context()
     return ai_service._build_dynamic_prompt()
   except Exception:
@@ -3543,7 +3550,7 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
         if path == "/api/preview-prompt":
           options = payload if isinstance(payload, dict) else {}
           preview_config = build_preview_config_from_options(options)
-          self._send_json({"prompt": _build_preview_prompt(preview_config)})
+          self._send_json({"prompt": _build_preview_prompt(preview_config, options.get("preview_weather"))})
           return
 
         if path == "/api/test-ai-image":
@@ -3551,7 +3558,7 @@ class ConfigManagerHandler(BaseHTTPRequestHandler):
           preview_config = build_preview_config_from_options(options)
           try:
             ai_service = AIBackgroundService(config_override=preview_config, output_override=str(TEST_AI_PREVIEW_PATH))
-            result = ai_service.generate_test_image(str(TEST_AI_PREVIEW_PATH), prompt_override=_build_preview_prompt(preview_config))
+            result = ai_service.generate_test_image(str(TEST_AI_PREVIEW_PATH), prompt_override=_build_preview_prompt(preview_config, options.get("preview_weather")))
             self._send_json({
               "message": f"Test image generated using {result.get('provider', 'openai')} ({result.get('model', '')}).",
               "prompt": result.get("prompt", ""),

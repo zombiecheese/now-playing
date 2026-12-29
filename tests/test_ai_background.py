@@ -25,7 +25,7 @@ def png(shade):
 class AIBackgroundTest(unittest.TestCase):
     def setUp(self):
         self.dir = support.SCRATCH / self.id()
-        self.weather_code, self.sun, self.fail = 800, DAY, False
+        self.weather_code, self.temperature, self.sun, self.fail = 800, 20, DAY, False
         self.prompts = []
         mock.patch.object(ai.requests, "get", self.fake_get).start()
         mock.patch.object(ai.requests, "post", self.fake_post).start()
@@ -39,6 +39,7 @@ class AIBackgroundTest(unittest.TestCase):
         now = int(time.time())
         response.json.return_value = {
             "name": "Melbourne",
+            "main": {"temp": self.temperature},
             "weather": [{"id": self.weather_code, "description": "test"}],
             "sys": {"sunrise": now + self.sun[0], "sunset": now + self.sun[1]},
         }
@@ -92,6 +93,38 @@ class AIBackgroundTest(unittest.TestCase):
         self.assert_generates(True)
         self.assertIn("Do not show a moon", self.prompts[-1])
         self.moon.return_value = "full"
+        self.assert_generates(False)
+
+    def test_extreme_temperatures(self):
+        for temperature in (39.4, 3.6):
+            self.temperature = temperature
+            prompt = self.prompt()
+            self.assertIn("accurate local weather", prompt)
+            self.assertNotIn("apocalypse", prompt)
+        for temperature, expected in ((40, "heat apocalypse"), (39.6, "heat apocalypse"), (45, "heat apocalypse"),
+                                      (3, "ice apocalypse"), (3.4, "ice apocalypse"), (-5, "ice apocalypse")):
+            self.temperature = temperature
+            prompt = self.prompt()
+            self.assertIn(expected, prompt)
+            self.assertNotIn("accurate local weather", prompt)
+
+    def prompt(self):
+        service = self.service()
+        service._prepare_context()
+        return service._build_dynamic_prompt()
+
+    def test_extreme_images_are_separate_and_shared_across_weather(self):
+        self.assert_generates(True)
+        self.temperature = 43
+        self.assert_generates(True)
+        self.weather_code = 804
+        self.assert_generates(False)
+        self.sun = NIGHT
+        self.assert_generates(True)
+        self.assertIn("Do not show a moon", self.prompts[-1])
+        self.temperature = 1
+        self.assert_generates(True)
+        self.sun, self.temperature, self.weather_code = DAY, 20, 800
         self.assert_generates(False)
 
     def test_failed_generation_uses_fallback_and_is_not_saved(self):
